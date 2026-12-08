@@ -299,7 +299,10 @@ export async function datenLaden(ablage: Ablage): Promise<Daten> {
         notiz: String(row[8] ?? ''),
         belege: String(row[9] ?? '').split(',').map((s) => s.trim()).filter(Boolean),
       })),
-    kmStaende: k.filter((row) => row[0] && num(row[1]) != null).map((row) => ({ datum: datum(row[0]), km: num(row[1])! })),
+    kmStaende: k
+      .map((row, i) => ({ row, zeile: i + 2 }))
+      .filter(({ row }) => row[0] && num(row[1]) != null)
+      .map(({ row, zeile }) => ({ datum: datum(row[0]), km: num(row[1])!, zeile })),
     fahrzeug: Object.fromEntries(f.filter((row) => row[0]).map((row) => [String(row[0]), String(row[1] ?? '')])),
     notizen: (n ?? [])
       .filter((row) => row[0] && row[1])
@@ -337,6 +340,43 @@ export async function zeilenImportieren(ablage: Ablage, art: 'eintraege' | 'kilo
 
 export async function kmSpeichern(ablage: Ablage, k: KmStand): Promise<void> {
   await anhaengen(ablage, BLATT_KM, [k.datum, k.km]);
+}
+
+/**
+ * Km rows have no id, so they are addressed by row number. Before changing a row we
+ * re-read it and make sure it still holds the expected values (sheet may have been
+ * edited elsewhere in the meantime).
+ */
+async function kmZeilePruefen(ablage: Ablage, alt: KmStand): Promise<number> {
+  if (!alt.zeile) throw new Error('Km-Stand nicht gefunden. Bitte neu laden.');
+  const r = await api<{ values?: (string | number)[][] }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${ablage.tabelleId}/values/${encodeURIComponent(`'${BLATT_KM}'!A${alt.zeile}:B${alt.zeile}`)}?valueRenderOption=UNFORMATTED_VALUE`,
+  );
+  const row = r.values?.[0] ?? [];
+  if (datum(row[0]) !== alt.datum || num(row[1]) !== alt.km) {
+    throw new Error('Die Tabelle wurde inzwischen geändert. Bitte die App neu laden und es nochmal versuchen.');
+  }
+  return alt.zeile;
+}
+
+export async function kmAendern(ablage: Ablage, alt: KmStand, neu: KmStand): Promise<void> {
+  const zeile = await kmZeilePruefen(ablage, alt);
+  await api(
+    `https://sheets.googleapis.com/v4/spreadsheets/${ablage.tabelleId}/values/${encodeURIComponent(`'${BLATT_KM}'!A${zeile}:B${zeile}`)}?valueInputOption=RAW`,
+    { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ values: [[neu.datum, neu.km]] }) },
+  );
+}
+
+export async function kmLoeschen(ablage: Ablage, alt: KmStand): Promise<void> {
+  const zeile = await kmZeilePruefen(ablage, alt);
+  await api(
+    `https://sheets.googleapis.com/v4/spreadsheets/${ablage.tabelleId}:batchUpdate`,
+    json({
+      requests: [
+        { deleteDimension: { range: { sheetId: ablage.blattIds[BLATT_KM], dimension: 'ROWS', startIndex: zeile - 1, endIndex: zeile } } },
+      ],
+    }),
+  );
 }
 
 export async function fahrzeugSpeichern(ablage: Ablage, werte: Record<string, string>): Promise<void> {

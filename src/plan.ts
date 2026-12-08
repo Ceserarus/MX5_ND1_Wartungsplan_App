@@ -35,6 +35,8 @@ export interface Eintrag {
 export interface KmStand {
   datum: string;
   km: number;
+  /** Row number in the "Kilometer" sheet (1-based), set when loaded. */
+  zeile?: number;
 }
 
 export type Status = 'ueberfaellig' | 'bald' | 'ok' | 'unbekannt';
@@ -126,10 +128,4 @@ export function alleFaelligkeiten(
       (a.restKm ?? Infinity) - (b.restKm ?? Infinity) ||
       (a.restTage ?? Infinity) - (b.restTage ?? Infinity),
   );
-}
-
-/** Highest known mileage from km log and maintenance entries. */
-export function aktuellerKmStand(kmStaende: KmStand[], eintraege: Eintrag[]): number | null {
-  const werte = [...kmStaende.map((k) => k.km), ...eintraege.map((e) => e.km)];
-  return werte.length ? Math.max(...werte) : null;
 }

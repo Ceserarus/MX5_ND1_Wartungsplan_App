@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
-import { kmProJahr, kmVerlauf, type Jahr, type Punkt } from './km';
+import { auffaelligePunkte, kmProJahr, kmProTag, kmVerlaufBereinigt, plausibilitaet, type Jahr, type Punkt } from './km';
 import type { Eintrag, KmStand } from './plan';
 
 const kmFmt = (n: number) => Math.round(n).toLocaleString('de-DE') + ' km';
@@ -23,70 +23,257 @@ function schoeneSkala(max: number, schritte = 4): number[] {
 
 const kurz = (n: number) => (n >= 1000 ? `${(n / 1000).toLocaleString('de-DE')} Tsd.` : String(n));
 
-export function Kilometer({ kmStaende, eintraege }: { kmStaende: KmStand[]; eintraege: Eintrag[] }) {
-  const verlauf = useMemo(() => kmVerlauf(kmStaende, eintraege), [kmStaende, eintraege]);
+const heute = () => new Date().toISOString().slice(0, 10);
+const kmLesen = (s: string) => Number(s.replace(/[.\s]/g, ''));
+
+/** Date + km input with plausibility check (asks for confirmation if the value looks wrong). */
+export function KmEingabe(props: {
+  andere: Punkt[];
+  startDatum?: string;
+  startKm?: string;
+  titel: string;
+  className?: string;
+  knopf?: string;
+  placeholder?: string;
+  onSpeichern: (k: KmStand) => Promise<void>;
+  onAbbrechen?: () => void;
+  onLoeschen?: () => Promise<void>;
+}) {
+  const [datum, setDatum] = useState(props.startDatum ?? heute());
+  const [km, setKm] = useState(props.startKm ?? '');
+  const [warnungBestaetigt, setWarnungBestaetigt] = useState(false);
+  const [speichert, setSpeichert] = useState(false);
+  const wert = kmLesen(km);
+  const gueltig = !!datum && Number.isFinite(wert) && wert > 0;
+  const warnung = gueltig ? plausibilitaet(props.andere, { datum, km: wert }) : null;
+
+  return (
+    <form
+      className={`km-eingabe ${props.className ?? ''}`}
+      onSubmit={async (e) => {
+        e.preventDefault();
+        if (!gueltig) return;
+        if (warnung && !warnungBestaetigt) {
+          setWarnungBestaetigt(true);
+          return;
+        }
+        setSpeichert(true);
+        try {
+          await props.onSpeichern({ datum, km: wert });
+          if (!props.startKm) {
+            setKm('');
+            setDatum(heute());
+          }
+        } finally {
+          setSpeichert(false);
+          setWarnungBestaetigt(false);
+        }
+      }}
+    >
+      <span className="km-eingabe-titel">{props.titel}</span>
+      <div className="zeile">
+        <input
+          type="date"
+          aria-label="Datum"
+          className="datum"
+          value={datum}
+          max={heute()}
+          required
+          onChange={(e) => {
+            setDatum(e.target.value);
+            setWarnungBestaetigt(false);
+          }}
+        />
+        <input
+          aria-label="Km-Stand"
+          inputMode="numeric"
+          placeholder={props.placeholder ?? 'z. B. 45000'}
+          value={km}
+          onChange={(e) => {
+            setKm(e.target.value);
+            setWarnungBestaetigt(false);
+          }}
+        />
+      </div>
+      {warnung && <p className={`km-warnung${warnungBestaetigt ? ' bestaetigen' : ''}`}>⚠ {warnung}{warnungBestaetigt && ' Wirklich so speichern?'}</p>}
+      <div className="zeile">
+        <button className="primaer" disabled={speichert || !gueltig}>
+          {speichert ? 'Speichert …' : warnungBestaetigt ? 'Trotzdem speichern' : (props.knopf ?? 'Speichern')}
+        </button>
+        {props.onAbbrechen && (
+          <button type="button" onClick={props.onAbbrechen} disabled={speichert}>
+            Abbrechen
+          </button>
+        )}
+        {props.onLoeschen && (
+          <button
+            type="button"
+            className="link gefahr"
+            disabled={speichert}
+            onClick={async () => {
+              if (!confirm(`Km-Stand vom ${datumFmt(props.startDatum ?? datum)} löschen?`)) return;
+              setSpeichert(true);
+              try {
+                await props.onLoeschen!();
+              } finally {
+                setSpeichert(false);
+              }
+            }}
+          >
+            Löschen
+          </button>
+        )}
+      </div>
+    </form>
+  );
+}
+
+interface Messpunkt extends Punkt {
+  key: string;
+  quelle: 'erfasst' | 'wartung';
+  stand?: KmStand;
+  auchWartung?: boolean;
+  warnung?: string | null;
+}
+
+/** All readings as a list: own km readings (editable) plus km from maintenance entries (read-only). */
+function messpunkte(kmStaende: KmStand[], eintraege: Eintrag[]): Messpunkt[] {
+  const wartung = new Map<string, Punkt>();
+  for (const e of eintraege) if (e.datum && Number.isFinite(e.km) && e.km > 0) wartung.set(`${e.datum}|${e.km}`, { datum: e.datum, km: e.km });
+  const liste: Messpunkt[] = kmStaende.map((k, i) => ({
+    datum: k.datum,
+    km: k.km,
+    key: `k${k.zeile ?? i}`,
+    quelle: 'erfasst',
+    stand: k,
+    auchWartung: wartung.delete(`${k.datum}|${k.km}`),
+  }));
+  for (const [key, p] of wartung) liste.push({ ...p, key: `w${key}`, quelle: 'wartung' });
+  const raus = auffaelligePunkte(liste);
+  const gut = liste.filter((_, i) => !raus.has(i));
+  liste.forEach((p, i) => {
+    if (raus.has(i)) p.warnung = plausibilitaet(gut, p) ?? 'Passt nicht zu den anderen Km-Ständen.';
+  });
+  return liste.sort((a, b) => b.datum.localeCompare(a.datum) || b.km - a.km);
+}
+
+export function Kilometer(props: {
+  kmStaende: KmStand[];
+  eintraege: Eintrag[];
+  onNeu: (k: KmStand) => Promise<void>;
+  onAendern: (alt: KmStand, neu: KmStand) => Promise<void>;
+  onLoeschen: (alt: KmStand) => Promise<void>;
+}) {
+  const { kmStaende, eintraege } = props;
+  const verlauf = useMemo(() => kmVerlaufBereinigt(kmStaende, eintraege), [kmStaende, eintraege]);
   const jahre = useMemo(() => kmProJahr(verlauf), [verlauf]);
-  const [tabelle, setTabelle] = useState(false);
-
-  if (verlauf.length < 2) {
-    return (
-      <>
-        <h2>Kilometer</h2>
-        <p>Sobald mindestens zwei Km-Stände erfasst sind, siehst du hier den Verlauf.</p>
-      </>
-    );
-  }
-
-  const erst = verlauf[0];
-  const letzt = verlauf[verlauf.length - 1];
-  const jahreGesamt = (ms(letzt.datum) - ms(erst.datum)) / (365.25 * 86_400_000);
-  const schnitt = jahreGesamt > 0 ? (letzt.km - erst.km) / jahreGesamt : 0;
+  const punkte = useMemo(() => messpunkte(kmStaende, eintraege), [kmStaende, eintraege]);
+  const [bearbeiten, setBearbeiten] = useState<string | null>(null);
+  const [alle, setAlle] = useState(false);
+  const proTag = kmProTag(verlauf);
+  const auffaellig = punkte.filter((p) => p.warnung).length;
+  const sichtbar = alle ? punkte : punkte.slice(0, 10);
 
   return (
     <>
       <h2>Kilometer</h2>
-      <div className="kennzahlen">
-        <div className="karte kennzahl">
-          <small>Aktuell</small>
-          <strong>{kmFmt(letzt.km)}</strong>
+      {verlauf.length > 0 && (
+        <div className="kennzahlen">
+          <div className="karte kennzahl">
+            <small>Aktuell</small>
+            <strong>{kmFmt(verlauf[verlauf.length - 1].km)}</strong>
+            <small>am {datumFmt(verlauf[verlauf.length - 1].datum)}</small>
+          </div>
+          <div className="karte kennzahl">
+            <small>Ø pro Jahr</small>
+            <strong>{proTag != null ? kmFmt(proTag * 365) : '–'}</strong>
+            <small>letzte 12 Monate</small>
+          </div>
         </div>
-        <div className="karte kennzahl">
-          <small>Ø pro Jahr</small>
-          <strong>{kmFmt(schnitt)}</strong>
+      )}
+
+      <KmEingabe
+        className="karte"
+        titel="Km-Stand erfassen"
+        andere={punkte}
+        placeholder={verlauf.length ? String(verlauf[verlauf.length - 1].km) : undefined}
+        onSpeichern={props.onNeu}
+      />
+
+      {verlauf.length >= 2 ? (
+        <>
+          <section className="karte diagramm">
+            <h3>Km-Stand über die Zeit</h3>
+            <Verlaufsdiagramm punkte={verlauf} />
+          </section>
+
+          <section className="karte diagramm">
+            <h3>Gefahrene Km pro Jahr</h3>
+            <Jahresdiagramm jahre={jahre} />
+            {jahre.some((j) => j.teilweise) && <p className="klein">Heller: Jahr nur teilweise erfasst.</p>}
+          </section>
+        </>
+      ) : (
+        <p>Sobald mindestens zwei Km-Stände erfasst sind, siehst du hier den Verlauf.</p>
+      )}
+
+      <h2>Alle Km-Stände</h2>
+      <p className="klein">
+        Tippe auf einen Km-Stand, um Datum oder Km zu korrigieren oder ihn zu löschen. Km aus Wartungseinträgen zählen mit und lassen
+        sich im Verlauf ändern.
+      </p>
+      {auffaellig > 0 && (
+        <div className="hinweis">
+          {auffaellig === 1 ? 'Ein Km-Stand passt' : `${auffaellig} Km-Stände passen`} nicht zu den anderen (markiert mit ⚠). Vielleicht ein
+          Tippfehler? Für Diagramme, Durchschnitt und Prognosen werden sie ignoriert.
         </div>
-      </div>
-
-      <section className="karte diagramm">
-        <h3>Km-Stand über die Zeit</h3>
-        <Verlaufsdiagramm punkte={verlauf} />
-      </section>
-
-      <section className="karte diagramm">
-        <h3>Gefahrene Km pro Jahr</h3>
-        <Jahresdiagramm jahre={jahre} />
-        {jahre.some((j) => j.teilweise) && <p className="klein">Heller: Jahr nur teilweise erfasst.</p>}
-      </section>
-
-      <button className="link" onClick={() => setTabelle(!tabelle)}>
-        {tabelle ? 'Tabelle ausblenden' : 'Alle Km-Stände als Tabelle'}
-      </button>
-      {tabelle && (
-        <table className="tabelle">
-          <thead>
-            <tr>
-              <th>Datum</th>
-              <th>Km-Stand</th>
-            </tr>
-          </thead>
-          <tbody>
-            {[...verlauf].reverse().map((p) => (
-              <tr key={p.datum}>
-                <td>{datumFmt(p.datum)}</td>
-                <td>{kmFmt(p.km)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      )}
+      <ul className="liste km-liste">
+        {sichtbar.map((p) =>
+          bearbeiten === p.key && p.stand ? (
+            <li key={p.key} className="karte">
+              <KmEingabe
+                titel="Km-Stand bearbeiten"
+                andere={punkte.filter((q) => q !== p)}
+                startDatum={p.datum}
+                startKm={String(p.km)}
+                onSpeichern={async (neu) => {
+                  await props.onAendern(p.stand!, neu);
+                  setBearbeiten(null);
+                }}
+                onLoeschen={async () => {
+                  await props.onLoeschen(p.stand!);
+                  setBearbeiten(null);
+                }}
+                onAbbrechen={() => setBearbeiten(null)}
+              />
+            </li>
+          ) : (
+            <li key={p.key} className={`karte km-punkt${p.warnung ? ' unplausibel' : ''}`}>
+              <button
+                className="km-punkt-knopf"
+                disabled={!p.stand}
+                onClick={() => setBearbeiten(p.key)}
+                aria-label={p.stand ? `Km-Stand vom ${datumFmt(p.datum)} bearbeiten` : undefined}
+              >
+                <span className="titel">
+                  <strong>{kmFmt(p.km)}</strong>
+                  <small>
+                    {datumFmt(p.datum)}
+                    {p.quelle === 'wartung' ? ' · aus Wartungseintrag' : p.auchWartung ? ' · auch im Wartungseintrag' : ''}
+                  </small>
+                  {p.warnung && <small className="km-warnung">⚠ {p.warnung}</small>}
+                </span>
+                {p.stand && <span className="bearbeiten-hinweis">Bearbeiten</span>}
+              </button>
+            </li>
+          ),
+        )}
+      </ul>
+      {punkte.length > 10 && (
+        <button className="link" onClick={() => setAlle(!alle)}>
+          {alle ? 'Weniger anzeigen' : `Alle ${punkte.length} anzeigen`}
+        </button>
       )}
     </>
   );
