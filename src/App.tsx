@@ -10,6 +10,8 @@ import {
   eintragLoeschen,
   eintragSpeichern,
   fahrzeugSpeichern,
+  kmAendern,
+  kmLoeschen,
   kmSpeichern,
   notizLoeschen,
   notizSpeichern,
@@ -22,21 +24,23 @@ import {
 } from './google';
 import {
   AKTION_TEXT,
-  aktuellerKmStand,
   alleFaelligkeiten,
   POSITIONEN,
   type Aktion,
   type Eintrag,
   type Faelligkeit,
+  type KmStand,
   type Position,
 } from './plan';
-import { kmImMonat } from './km';
-import { Kilometer } from './Kilometer';
+import { kmVerlaufBereinigt, prognoseDatum, tageZwischen, type Punkt } from './km';
+import { KmEingabe, Kilometer } from './Kilometer';
 import { InfoBlatt } from './Info';
 import { CsvImport } from './ImportCsv';
 
 type Ansicht = 'uebersicht' | 'neu' | 'verlauf' | 'kilometer' | 'fahrzeug';
 
+/** Remind to update the odometer if the last reading is older than this. */
+const KM_ERINNERUNG_TAGE = 30;
 const heute = () => new Date().toISOString().slice(0, 10);
 const kmFmt = (n: number) => n.toLocaleString('de-DE') + ' km';
 const datumFmt = (d: string) => (d ? new Date(d + 'T00:00:00').toLocaleDateString('de-DE') : '–');
@@ -102,7 +106,9 @@ export default function App() {
     );
   }
 
-  const kmAktuell = aktuellerKmStand(daten.kmStaende, daten.eintraege);
+  // Highest plausible reading; obvious typos (see Km tab) are ignored
+  const kmVerlaufAlle = kmVerlaufBereinigt(daten.kmStaende, daten.eintraege);
+  const kmAktuell = kmVerlaufAlle.length ? Math.max(...kmVerlaufAlle.map((p) => p.km)) : null;
   const erstzulassung = daten.fahrzeug['Erstzulassung'] || null;
 
   return (
@@ -127,9 +133,9 @@ export default function App() {
             daten={daten}
             kmAktuell={kmAktuell}
             erstzulassung={erstzulassung}
-            onKm={async (km) => {
+            onKm={async (k) => {
               try {
-                await kmSpeichern(ablage, { datum: heute(), km });
+                await kmSpeichern(ablage, k);
                 await neuLaden();
               } catch (e) {
                 setFehler((e as Error).message);
@@ -178,7 +184,36 @@ export default function App() {
             }}
           />
         )}
-        {ansicht === 'kilometer' && <Kilometer kmStaende={daten.kmStaende} eintraege={daten.eintraege} />}
+        {ansicht === 'kilometer' && (
+          <Kilometer
+            kmStaende={daten.kmStaende}
+            eintraege={daten.eintraege}
+            onNeu={async (k) => {
+              try {
+                await kmSpeichern(ablage, k);
+                await neuLaden();
+              } catch (e) {
+                setFehler((e as Error).message);
+              }
+            }}
+            onAendern={async (alt, neu) => {
+              try {
+                await kmAendern(ablage, alt, neu);
+                await neuLaden();
+              } catch (e) {
+                setFehler((e as Error).message);
+              }
+            }}
+            onLoeschen={async (alt) => {
+              try {
+                await kmLoeschen(ablage, alt);
+                await neuLaden();
+              } catch (e) {
+                setFehler((e as Error).message);
+              }
+            }}
+          />
+        )}
         {ansicht === 'fahrzeug' && (
           <Fahrzeug
             ablage={ablage}
@@ -252,21 +287,21 @@ function Uebersicht(props: {
   daten: Daten;
   kmAktuell: number | null;
   erstzulassung: string | null;
-  onKm: (km: number) => Promise<void>;
+  onKm: (k: KmStand) => Promise<void>;
   onErfassen: (positionId: string) => void;
   onFahrzeug: () => void;
   onInfo: (p: Position) => void;
 }) {
   const { daten, kmAktuell, erstzulassung } = props;
-  const [km, setKm] = useState('');
-  const [speichert, setSpeichert] = useState(false);
   const liste = useMemo(
     () => alleFaelligkeiten(daten.eintraege, kmAktuell, heute(), erstzulassung),
     [daten.eintraege, kmAktuell, erstzulassung],
   );
   const offen = liste.filter((f) => f.status === 'ueberfaellig' || f.status === 'bald').length;
-  const monatFehlt = !kmImMonat(daten.kmStaende, heute());
-  const monatName = new Date().toLocaleDateString('de-DE', { month: 'long' });
+  const verlauf = useMemo(() => kmVerlaufBereinigt(daten.kmStaende, daten.eintraege), [daten.kmStaende, daten.eintraege]);
+  const letzter = verlauf[verlauf.length - 1];
+  const tageSeit = letzter ? tageZwischen(letzter.datum, heute()) : null;
+  const erinnern = tageSeit == null || tageSeit > KM_ERINNERUNG_TAGE;
 
   return (
     <>
@@ -277,32 +312,19 @@ function Uebersicht(props: {
         </div>
       )}
 
-      <form
-        className={`karte km-form${monatFehlt ? ' erinnerung' : ''}`}
-        onSubmit={async (e) => {
-          e.preventDefault();
-          const wert = Number(km.replace(/\./g, ''));
-          if (!wert) return;
-          setSpeichert(true);
-          await props.onKm(wert);
-          setSpeichert(false);
-          setKm('');
-        }}
-      >
-        <label htmlFor="km">{monatFehlt ? `Km-Stand für ${monatName} fehlt noch` : 'Aktueller Km-Stand'}</label>
-        <div className="zeile">
-          <input
-            id="km"
-            inputMode="numeric"
-            placeholder={kmAktuell != null ? String(kmAktuell) : 'z. B. 45000'}
-            value={km}
-            onChange={(e) => setKm(e.target.value)}
-          />
-          <button className="primaer" disabled={speichert || !km}>
-            Speichern
-          </button>
-        </div>
-      </form>
+      <KmEingabe
+        className={`karte km-form${erinnern ? ' erinnerung' : ''}`}
+        titel={
+          !letzter
+            ? 'Km-Stand eintragen'
+            : erinnern
+              ? `Letzter Km-Stand vor ${tageSeit} Tagen, magst du ihn aktualisieren?`
+              : `Km-Stand (zuletzt ${kmFmt(letzter.km)} am ${datumFmt(letzter.datum)})`
+        }
+        andere={verlauf}
+        placeholder={kmAktuell != null ? String(kmAktuell) : undefined}
+        onSpeichern={props.onKm}
+      />
 
       <h2>{offen ? `${offen} ${offen === 1 ? 'Punkt' : 'Punkte'} fällig oder bald fällig` : 'Alles im grünen Bereich'}</h2>
       <ul className="liste">
@@ -310,6 +332,7 @@ function Uebersicht(props: {
           <FaelligkeitZeile
             key={f.position.id}
             f={f}
+            verlauf={verlauf}
             hatEigenes={daten.notizen.some((n) => n.positionId === f.position.id && (n.typ === 'link' || n.inhalt.trim()))}
             onErfassen={() => props.onErfassen(f.position.id)}
             onInfo={() => props.onInfo(f.position)}
@@ -329,16 +352,20 @@ const STATUS_TEXT: Record<Faelligkeit['status'], string> = {
 
 function FaelligkeitZeile({
   f,
+  verlauf,
   hatEigenes,
   onErfassen,
   onInfo,
 }: {
   f: Faelligkeit;
+  verlauf: Punkt[];
   hatEigenes: boolean;
   onErfassen: () => void;
   onInfo: () => void;
 }) {
   const [offen, setOffen] = useState(false);
+  // Estimated date for the km limit, from the recent average mileage
+  const kmDatum = f.faelligKm != null && f.restKm != null && f.restKm > 0 ? prognoseDatum(verlauf, f.faelligKm) : null;
   const teile: string[] = [];
   if (f.restKm != null) teile.push(f.restKm <= 0 ? `seit ${kmFmt(-f.restKm)}` : `in ${kmFmt(f.restKm)}`);
   if (f.restTage != null) {
@@ -388,6 +415,13 @@ function FaelligkeitZeile({
           <p>
             Fällig: {[f.faelligKm != null && kmFmt(f.faelligKm), f.faelligDatum && datumFmt(f.faelligDatum)].filter(Boolean).join(' oder ') || '–'}
           </p>
+          {kmDatum && (
+            <p className="klein">
+              {kmFmt(f.faelligKm!)} erreichst du bei deiner Fahrleistung voraussichtlich{' '}
+              {new Date(kmDatum + 'T00:00:00').toLocaleDateString('de-DE', { month: 'long', year: 'numeric' })}
+              {f.faelligDatum && (kmDatum < f.faelligDatum ? ', also vor dem Datum.' : ', das Datum kommt also zuerst.')}
+            </p>
+          )}
           {f.position.hinweis && <p className="klein">{f.position.hinweis}</p>}
           <button className="primaer" onClick={onErfassen}>
             Erledigt eintragen

@@ -198,3 +198,16 @@ dialog.infoblatt::backdrop { background: rgba(0, 0, 0, 0.45); }
 .link-form { display: flex; flex-direction: column; gap: 0.5rem; margin-top: 0.25rem; }
 .link-form button { align-self: flex-start; }
 .leise { color: var(--leise); font-size: 0.9rem; margin: 0; }
+
+/* Km-Stand erfassen / bearbeiten */
+.km-eingabe { padding: 0.9rem; display: flex; flex-direction: column; gap: 0.5rem; }
+.km-eingabe.karte { margin: 1rem 0 0.5rem; }
+.km-liste .km-eingabe { padding: 0.8rem 0.9rem; }
+.km-eingabe-titel { font-weight: 600; }
+.km-eingabe input.datum { flex: 0 1 11rem; }
+.km-warnung { margin: 0; color: var(--gelb); font-size: 0.85rem; }
+.km-warnung.bestaetigen { color: var(--rot); font-weight: 600; }
+.km-punkt-knopf { width: 100%; display: flex; align-items: center; gap: 0.75rem; text-align: left; border: 0; background: none; padding: 0.65rem 0.9rem; }
+.km-punkt-knopf:disabled { opacity: 1; cursor: default; }
+.bearbeiten-hinweis { color: var(--akzent); font-size: 0.85rem; }
+.km-punkt.unplausibel { border-color: var(--gelb); }
